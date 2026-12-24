@@ -1,0 +1,64 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+        with:
+          path: patch-repo
+
+      - name: Checkout Reukix/Reloc v1.0.2 (cdf6224)
+        uses: actions/checkout@v4
+        with:
+          repository: Reukix/Reloc
+          ref: cdf6224
+          path: reloc
+
+      - name: Apply minimal ldprobe RLTLSSocket.m patch
+        run: |
+          cp patch-repo/patches/RLTLSSocket.m.patch reloc/
+          cd reloc
+          patch -p1 -N < RLTLSSocket.m.patch
+          rm -f RLTLSSocket.m.patch
+
+      - name: Build unsigned Reloc.app
+        working-directory: reloc
+        run: |
+          xcodebuild \
+            -project Reloc.xcodeproj \
+            -scheme Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: reloc
+        run: |
+          rm -rf build/Payload build/Reloc-ldprobe-test-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R build/Release-iphoneos/Reloc.app build/Payload/
+          cd build
+          zip -r -9 Reloc-ldprobe-test-unsigned.ipa Payload
+          ls -lh Reloc-ldprobe-test-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reloc-ldprobe-test-unsigned-ipa
+          path: reloc/build/Reloc-ldprobe-test-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
