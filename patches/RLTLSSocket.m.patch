@@ -1,0 +1,326 @@
+--- RLTLSSocket.m.orig	2026-12-24 09:19:54.131981317 +0000
++++ reloc/Reloc/Core/ObjC/RLTLSSocket.m	2026-12-24 09:19:54.146981317 +0000
+@@ -5,10 +5,15 @@
+ #import <arpa/inet.h>
+ #import <errno.h>
+ #import <fcntl.h>
++#import <ifaddrs.h>
++#import <net/if.h>
+ #import <netdb.h>
++#import <netinet/in.h>
+ #import <netinet/tcp.h>
++#import <os/log.h>
+ #import <poll.h>
+ #import <stdatomic.h>
++#import <string.h>
+ #import <sys/socket.h>
+ #import <unistd.h>
+ 
+@@ -241,6 +246,278 @@
+     return errSecSuccess;
+ }
+ 
++
++// MARK: - ldprobe dual-stack lo0 loopback helpers
++
++static os_log_t RLSockLog(void) {
++    static os_log_t log = NULL;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        log = os_log_create("dev.reloc.ios", "TLSSocket");
++    });
++    return log;
++}
++
++static BOOL RLIsLoopbackTargetHost(NSString *host) {
++    if (host.length == 0) return NO;
++    return ([host isEqualToString:@"10.7.0.1"] ||
++            [host isEqualToString:@"127.0.0.1"] ||
++            [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame ||
++            [host isEqualToString:@"::1"]);
++}
++
++/// Finds an active non-loopback local IPv4 address suitable for ldprobe's lo0 IPv4-mapped IPv6 connect.
++/// Prefers `en0` (Wi-Fi) and falls back to `bridge100` (Personal Hotspot).
++/// Explicitly skips `pdp_ip*`, `lo0`, point-to-point/tunnel interfaces, and `127.*` / `169.254.*`.
++static BOOL RLFindLocalIPv4ForLoopback(char *outIP, size_t outIPLen, char *outIfName, size_t outIfNameLen) {
++    if (!outIP || outIPLen == 0 || !outIfName || outIfNameLen == 0) return NO;
++    outIP[0] = '\0';
++    outIfName[0] = '\0';
++
++    struct ifaddrs *ifap = NULL;
++    if (getifaddrs(&ifap) != 0 || !ifap) {
++        os_log_error(RLSockLog(), "[ldprobe] getifaddrs failed: errno=%{public}d (%{public}s)", errno, strerror(errno));
++        return NO;
++    }
++
++    char fallbackIP[INET_ADDRSTRLEN] = {0};
++    char fallbackIf[IF_NAMESIZE] = {0};
++    BOOL foundEn0 = NO;
++    BOOL foundBridge = NO;
++
++    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
++        if (!ifa->ifa_addr || !ifa->ifa_name) continue;
++        if (ifa->ifa_addr->sa_family != AF_INET) continue;
++        if ((ifa->ifa_flags & IFF_UP) == 0) continue;
++        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
++        if ((ifa->ifa_flags & IFF_POINTOPOINT) != 0) continue;
++
++        const char *name = ifa->ifa_name;
++        if (strncmp(name, "pdp_ip", 6) == 0 || strncmp(name, "lo", 2) == 0 ||
++            strncmp(name, "utun", 4) == 0 || strncmp(name, "ipsec", 5) == 0) {
++            continue;
++        }
++
++        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
++        char ipBuf[INET_ADDRSTRLEN] = {0};
++        if (!inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) continue;
++        if (strncmp(ipBuf, "127.", 4) == 0 || strncmp(ipBuf, "169.254.", 8) == 0) continue;
++
++        if (strcmp(name, "en0") == 0) {
++            strlcpy(outIP, ipBuf, outIPLen);
++            strlcpy(outIfName, name, outIfNameLen);
++            foundEn0 = YES;
++            break;
++        } else if (strcmp(name, "bridge100") == 0 && !foundBridge) {
++            strlcpy(fallbackIP, ipBuf, sizeof(fallbackIP));
++            strlcpy(fallbackIf, name, sizeof(fallbackIf));
++            foundBridge = YES;
++        }
++    }
++
++    freeifaddrs(ifap);
++
++    if (foundEn0) {
++        return YES;
++    }
++    if (foundBridge) {
++        strlcpy(outIP, fallbackIP, outIPLen);
++        strlcpy(outIfName, fallbackIf, outIfNameLen);
++        return YES;
++    }
++    return NO;
++}
++
++static int RLConnectMappedLoopback(const char *localIPv4,
++                                   const char *ifName,
++                                   uint16_t port,
++                                   BOOL bindSource,
++                                   BOOL connectZero,
++                                   CFAbsoluteTime deadline,
++                                   const char *modeLabel,
++                                   int *outErrno) {
++    int fd = socket(AF_INET6, SOCK_STREAM, 0);
++    if (fd < 0) {
++        int err = errno;
++        if (outErrno) *outErrno = err;
++        os_log_error(RLSockLog(),
++                     "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s port=%u socket(AF_INET6) failed errno=%{public}d (%{public}s)",
++                     modeLabel, ifName, localIPv4, (unsigned)port, err, strerror(err));
++        return -1;
++    }
++
++    int one = 1;
++    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++
++    int v6only = 0;
++    if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) != 0) {
++        int err = errno;
++        os_log_error(RLSockLog(),
++                     "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s port=%u setsockopt(IPV6_V6ONLY=0) failed errno=%{public}d (%{public}s)",
++                     modeLabel, ifName, localIPv4, (unsigned)port, err, strerror(err));
++        close(fd);
++        if (outErrno) *outErrno = err;
++        return -1;
++    }
++
++    unsigned int lo0Index = if_nametoindex("lo0");
++    if (lo0Index == 0) {
++        int err = ENXIO;
++        os_log_error(RLSockLog(),
++                     "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s port=%u if_nametoindex(lo0) returned 0",
++                     modeLabel, ifName, localIPv4, (unsigned)port);
++        close(fd);
++        if (outErrno) *outErrno = err;
++        return -1;
++    }
++
++    if (setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &lo0Index, sizeof(lo0Index)) != 0) {
++        int err = errno;
++        os_log_error(RLSockLog(),
++                     "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s port=%u setsockopt(IPV6_BOUND_IF=lo0) failed errno=%{public}d (%{public}s)",
++                     modeLabel, ifName, localIPv4, (unsigned)port, err, strerror(err));
++        close(fd);
++        if (outErrno) *outErrno = err;
++        return -1;
++    }
++
++    if (bindSource) {
++        char mappedSrc[64];
++        snprintf(mappedSrc, sizeof(mappedSrc), "::ffff:%s", localIPv4);
++
++        struct sockaddr_in6 srcAddr;
++        memset(&srcAddr, 0, sizeof(srcAddr));
++        srcAddr.sin6_len = sizeof(srcAddr);
++        srcAddr.sin6_family = AF_INET6;
++        srcAddr.sin6_port = 0;
++        if (inet_pton(AF_INET6, mappedSrc, &srcAddr.sin6_addr) != 1) {
++            close(fd);
++            if (outErrno) *outErrno = EINVAL;
++            return -1;
++        }
++
++        if (bind(fd, (struct sockaddr *)&srcAddr, sizeof(srcAddr)) != 0) {
++            int err = errno;
++            os_log_error(RLSockLog(),
++                         "[ldprobe] mode=%{public}s if=%{public}s src=%{public}s port=%u bind() failed errno=%{public}d (%{public}s)",
++                         modeLabel, ifName, mappedSrc, (unsigned)port, err, strerror(err));
++            close(fd);
++            if (outErrno) *outErrno = err;
++            return -1;
++        }
++    }
++
++    int flags = fcntl(fd, F_GETFL, 0);
++    if (flags >= 0) {
++        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++    }
++
++    char mappedDst[64];
++    snprintf(mappedDst, sizeof(mappedDst), "::ffff:%s", connectZero ? "0.0.0.0" : localIPv4);
++
++    struct sockaddr_in6 dstAddr;
++    memset(&dstAddr, 0, sizeof(dstAddr));
++    dstAddr.sin6_len = sizeof(dstAddr);
++    dstAddr.sin6_family = AF_INET6;
++    dstAddr.sin6_port = htons(port);
++    if (inet_pton(AF_INET6, mappedDst, &dstAddr.sin6_addr) != 1) {
++        close(fd);
++        if (outErrno) *outErrno = EINVAL;
++        return -1;
++    }
++
++    int rc = connect(fd, (struct sockaddr *)&dstAddr, sizeof(dstAddr));
++    if (rc == 0) {
++        os_log_info(RLSockLog(),
++                    "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s dst=%{public}s port=%u connected immediately",
++                    modeLabel, ifName, localIPv4, mappedDst, (unsigned)port);
++        return fd;
++    }
++
++    if (errno == EINPROGRESS) {
++        int ready = RLPollFD(fd, -1, NULL, POLLOUT, deadline);
++        if (ready > 0) {
++            int soErr = 0;
++            socklen_t len = sizeof(soErr);
++            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
++                os_log_info(RLSockLog(),
++                            "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s dst=%{public}s port=%u connected",
++                            modeLabel, ifName, localIPv4, mappedDst, (unsigned)port);
++                return fd;
++            }
++            int err = soErr ?: ECONNREFUSED;
++            os_log_error(RLSockLog(),
++                         "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s dst=%{public}s port=%u connect SO_ERROR errno=%{public}d (%{public}s)",
++                         modeLabel, ifName, localIPv4, mappedDst, (unsigned)port, err, strerror(err));
++            close(fd);
++            if (outErrno) *outErrno = err;
++            return -1;
++        }
++        int err = (ready == 0) ? ETIMEDOUT : errno;
++        os_log_error(RLSockLog(),
++                     "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s dst=%{public}s port=%u poll failed errno=%{public}d (%{public}s)",
++                     modeLabel, ifName, localIPv4, mappedDst, (unsigned)port, err, strerror(err));
++        close(fd);
++        if (outErrno) *outErrno = err;
++        return -1;
++    }
++
++    int err = errno;
++    os_log_error(RLSockLog(),
++                 "[ldprobe] mode=%{public}s if=%{public}s ip=%{public}s dst=%{public}s port=%u connect() failed errno=%{public}d (%{public}s)",
++                 modeLabel, ifName, localIPv4, mappedDst, (unsigned)port, err, strerror(err));
++    close(fd);
++    if (outErrno) *outErrno = err;
++    return -1;
++}
++
++static int RLTryLDProbeLoopbackConnect(uint16_t port, CFAbsoluteTime overallDeadline, int *outErrno) {
++    char localIP[INET_ADDRSTRLEN] = {0};
++    char ifName[IF_NAMESIZE] = {0};
++    if (!RLFindLocalIPv4ForLoopback(localIP, sizeof(localIP), ifName, sizeof(ifName))) {
++        os_log_info(RLSockLog(),
++                    "[ldprobe] port=%u skipped: no active en0/bridge100 IPv4 address (falling back to getaddrinfo)",
++                    (unsigned)port);
++        if (outErrno) *outErrno = EADDRNOTAVAIL;
++        return -1;
++    }
++
++    struct {
++        const char *label;
++        BOOL bindSource;
++        BOOL connectZero;
++    } strategies[3] = {
++        { "src->self",    YES, NO  },
++        { "nosrc->ip",    NO,  NO  },
++        { "src->0.0.0.0", YES, YES },
++    };
++
++    int lastErr = ECONNREFUSED;
++    for (size_t i = 0; i < 3; i++) {
++        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
++        CFAbsoluteTime remaining = overallDeadline - now;
++        if (remaining <= 0.1) {
++            lastErr = ETIMEDOUT;
++            break;
++        }
++        CFAbsoluteTime attemptDeadline = now + MIN(remaining, 1.5);
++        int fd = RLConnectMappedLoopback(localIP,
++                                         ifName,
++                                         port,
++                                         strategies[i].bindSource,
++                                         strategies[i].connectZero,
++                                         attemptDeadline,
++                                         strategies[i].label,
++                                         &lastErr);
++        if (fd >= 0) {
++            return fd;
++        }
++    }
++
++    if (outErrno) *outErrno = lastErr;
++    return -1;
++}
++
+ @implementation RLTLSSocket
+ 
+ - (instancetype)initWithFileDescriptor:(int)fd {
+@@ -274,6 +551,19 @@
+                                         port:(uint16_t)port
+                                      timeout:(NSTimeInterval)timeout
+                                        error:(NSError * _Nullable * _Nullable)error {
++    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + MAX(timeout, 0.5);
++
++    if (RLIsLoopbackTargetHost(host)) {
++        int ldErrno = 0;
++        int ldFd = RLTryLDProbeLoopbackConnect(port, deadline, &ldErrno);
++        if (ldFd >= 0) {
++            return [self initWithFileDescriptor:ldFd];
++        }
++        os_log_info(RLSockLog(),
++                    "[ldprobe] falling back to getaddrinfo for %{public}@:%u (lastErrno=%{public}d)",
++                    host, (unsigned)port, ldErrno);
++    }
++
+     struct addrinfo hints;
+     memset(&hints, 0, sizeof(hints));
+     hints.ai_socktype = SOCK_STREAM;
+@@ -295,8 +585,6 @@
+ 
+     int sockfd = -1;
+     int lastErrno = ECONNREFUSED;
+-    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + MAX(timeout, 0.5);
+-
+     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
+         int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+         if (fd < 0) {
