@@ -20,7 +20,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Reukix/Reloc
-          ref: cdf6224
+          ref: cdf622408f2737773f7abf5eebbfd317696cd76d
           path: reloc
 
       - name: Apply minimal ldprobe RLTLSSocket.m patch
